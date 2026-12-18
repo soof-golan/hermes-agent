@@ -144,18 +144,34 @@ def test_completion_usage_is_zero_when_the_agent_reports_none(tmp_path):
     assert completion.usage.total_tokens == 0
 
 
-def test_subclass_transport_reports_each_prompt_usage_through_record_prompt_usage(tmp_path):
+def test_subclass_transport_reports_each_prompt_result_through_record_prompt_result(tmp_path):
     class _OwnTransport(ACPClient):
         def _run_prompt(self, prompt_text, *, timeout_seconds, model=None):
-            self.record_prompt_usage({"stopReason": "end_turn", "usage": _PROMPT_USAGE})
-            self.record_prompt_usage({"stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 4, "totalTokens": 7}})
-            self.record_prompt_usage({"stopReason": "end_turn"})
+            self.record_prompt_result({"stopReason": "end_turn", "usage": _PROMPT_USAGE})
+            self.record_prompt_result({"stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 4, "totalTokens": 7}})
+            self.record_prompt_result({"stopReason": "max_tokens"})
             return "done", ""
 
     completion = _OwnTransport(command="unused", acp_cwd=str(tmp_path)).chat.completions.create(
         messages=[{"role": "user", "content": "hi"}], timeout=30)
     assert _buckets(completion.usage) == CanonicalUsage(
         input_tokens=15, output_tokens=39, cache_read_tokens=900, cache_write_tokens=80, reasoning_tokens=5)
+    assert completion.choices[0].finish_reason == "length"
+
+
+@pytest.mark.parametrize(("stop_reason", "finish_reason"), [
+    ("end_turn", "stop"), ("max_tokens", "length"), ("refusal", "content_filter"), ("cancelled", "stop"),
+    ("max_turn_requests", "stop"),
+])
+def test_finish_reason_follows_the_agents_stop_reason(tmp_path, stop_reason, finish_reason):
+    body = _CATALOG_SERVER.replace('{"stopReason": "end_turn"}', f'{{"stopReason": "{stop_reason}"}}')
+    command, *args = _server(tmp_path, body)
+    client = ACPClient(command=command, args=args, acp_cwd=str(tmp_path))
+    messages = [{"role": "user", "content": "hi"}]
+
+    assert client.chat.completions.create(messages=messages, timeout=30).choices[0].finish_reason == finish_reason
+    chunks = client.chat.completions.create(messages=messages, timeout=30, stream=True)
+    assert [c.choices[0].finish_reason for c in chunks if c.choices and c.choices[0].finish_reason] == [finish_reason]
 
 
 _FROZEN_SUBCLASS_PLUGIN = '''
