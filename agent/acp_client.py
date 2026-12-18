@@ -31,6 +31,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any, cast
@@ -59,7 +60,6 @@ _PROMPT_PREAMBLE = (
     "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
     "If no tool is needed, answer normally.",
 )
-_PROMPT_RESULTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("acp_prompt_results", default=None)
 # ACP ``StopReason`` -> Chat ``finish_reason``; ``end_turn`` and the rest are a normal stop.
 _FINISH_REASONS = {"max_tokens": "length", "refusal": "content_filter"}
 _ACP_USAGE_KEYS = ("inputTokens", "cachedReadTokens", "cachedWriteTokens", "outputTokens", "thoughtTokens")
@@ -259,18 +259,34 @@ def _effective_timeout(timeout: Any) -> float:
     return max((float(v) for v in candidates if isinstance(v, (int, float))), default=_DEFAULT_TIMEOUT_SECONDS)
 
 
+@dataclass
+class _PromptAccount:
+    """What the agent reported while one completion was built: each ``session/prompt`` result, and the
+    context occupancy (``used``) of its last ``usage_update``."""
+
+    results: list[dict[str, Any]] = field(default_factory=list)
+    context_used: int = 0
+
+
+_PROMPT_ACCOUNT: ContextVar[_PromptAccount | None] = ContextVar("acp_prompt_account", default=None)
+
+
 def _acp_count(usage: dict[str, Any], key: str) -> int:
     value = usage.get(key)
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-def _completion_usage(results: list[dict[str, Any]]) -> SimpleNamespace:
+def _completion_usage(account: _PromptAccount) -> SimpleNamespace:
     """OpenAI Chat usage summed over the ACP ``PromptResponse.usage`` reports of one completion.
 
     ACP counts input, cache reads, cache writes, output and thought tokens apart (``totalTokens`` is
     their sum); Chat ``prompt_tokens`` includes both cache buckets and ``completion_tokens`` the
-    reasoning. ``usage`` is optional in ACP, so an agent that omits it reports zero."""
-    usages = [usage for result in results if isinstance(usage := result.get("usage"), dict)]
+    reasoning. ``usage`` is optional in ACP, so an agent that omits it reports zero.
+
+    The sum is what the agent billed across every model call of its turn, which overstates the
+    context. ``initial_prompt_tokens`` carries the agent's own ``usage_update.used`` when it sent one,
+    so compaction and the context meter read the real occupancy while billing keeps the sum."""
+    usages = [usage for result in account.results if isinstance(usage := result.get("usage"), dict)]
     fresh, cache_read, cache_write, output, thought = (
         sum(_acp_count(usage, key) for usage in usages) for key in _ACP_USAGE_KEYS)
     prompt_tokens, completion_tokens = fresh + cache_read + cache_write, output + thought
@@ -278,6 +294,7 @@ def _completion_usage(results: list[dict[str, Any]]) -> SimpleNamespace:
         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=prompt_tokens + completion_tokens,
         prompt_tokens_details=SimpleNamespace(cached_tokens=cache_read, cache_write_tokens=cache_write),
         completion_tokens_details=SimpleNamespace(reasoning_tokens=thought),
+        **({"initial_prompt_tokens": account.context_used} if account.context_used else {}),
     )
 
 
@@ -354,8 +371,8 @@ class ACPClient:
     def record_prompt_result(self, result: Any) -> None:
         """Count a ``session/prompt`` result toward the completion being built: its ``usage`` adds up
         and the last ``stopReason`` sets ``finish_reason``. A no-op outside ``chat.completions.create``."""
-        if (results := _PROMPT_RESULTS.get()) is not None and isinstance(result, dict):
-            results.append(result)
+        if (account := _PROMPT_ACCOUNT.get()) is not None and isinstance(result, dict):
+            account.results.append(result)
 
     def _resolve_command(self) -> str:
         return next((v for name in self.command_env_vars if (v := os.getenv(name, "").strip())), "") or self.default_command
@@ -426,13 +443,13 @@ class ACPClient:
         tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
     ) -> Any:
         prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
-        results: list[dict[str, Any]] = []
-        results_token = _PROMPT_RESULTS.set(results)
+        account = _PromptAccount()
+        account_token = _PROMPT_ACCOUNT.set(account)
         try:
             response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=model)
         finally:
-            _PROMPT_RESULTS.reset(results_token)
-        stop_reason = str(results[-1].get("stopReason") or "") if results else ""
+            _PROMPT_ACCOUNT.reset(account_token)
+        stop_reason = str(account.results[-1].get("stopReason") or "") if account.results else ""
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
         message = SimpleNamespace(
             content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None, reasoning_content=reasoning or None,
@@ -441,7 +458,7 @@ class ACPClient:
         completion = SimpleNamespace(
             choices=[SimpleNamespace(
                 message=message, finish_reason=_FINISH_REASONS.get(stop_reason) or ("tool_calls" if tool_calls else "stop"))],
-            usage=_completion_usage(results),
+            usage=_completion_usage(account),
             model=model or self.placeholder_model,
         )
         return _completion_to_stream_chunks(completion) if stream else completion
@@ -599,6 +616,8 @@ class ACPClient:
             content = update.get("content") or {}
             chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
             sinks = {"agent_message_chunk": text_parts, "agent_thought_chunk": reasoning_parts}
+            if update.get("sessionUpdate") == "usage_update" and (account := _PROMPT_ACCOUNT.get()) is not None:
+                account.context_used = _acp_count(update, "used") or account.context_used
             if chunk_text and (sink := sinks.get(str(update.get("sessionUpdate") or "").strip())) is not None:
                 sink.append(chunk_text)
             return True

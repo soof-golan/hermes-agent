@@ -159,6 +159,34 @@ def test_subclass_transport_reports_each_prompt_result_through_record_prompt_res
     assert completion.choices[0].finish_reason == "length"
 
 
+def test_compaction_reads_the_agents_context_size_not_the_billed_prompt(tmp_path):
+    update = {"sessionUpdate": "usage_update", "used": 400, "size": 200000}
+    later = {**update, "used": 650}
+    notify = "".join(
+        f"        print(json.dumps({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'update': {u!r}}}}}), flush=True)\n"
+        for u in (update, later))
+    body = _CATALOG_SERVER.replace(
+        '        result = {"stopReason": "end_turn"}',
+        notify + f'        result = {{"stopReason": "end_turn", "usage": {json.dumps(_PROMPT_USAGE)}}}')
+    command, *args = _server(tmp_path, body)
+    client = ACPClient(command=command, args=args, acp_cwd=str(tmp_path))
+    messages = [{"role": "user", "content": "hi"}]
+
+    usage = client.chat.completions.create(messages=messages, timeout=30).usage
+    assert (usage.prompt_tokens, getattr(usage, "initial_prompt_tokens", None)) == (992, 650)
+    streamed = client.chat.completions.create(messages=messages, timeout=30, stream=True)[-1].usage
+    assert getattr(streamed, "initial_prompt_tokens", None) == 650
+
+
+def test_compaction_falls_back_to_the_billed_prompt_without_a_usage_update(tmp_path):
+    body = _CATALOG_SERVER.replace(
+        'result = {"stopReason": "end_turn"}', f'result = {{"stopReason": "end_turn", "usage": {json.dumps(_PROMPT_USAGE)}}}')
+    command, *args = _server(tmp_path, body)
+    usage = ACPClient(command=command, args=args, acp_cwd=str(tmp_path)).chat.completions.create(
+        messages=[{"role": "user", "content": "hi"}], timeout=30).usage
+    assert getattr(usage, "initial_prompt_tokens", None) is None
+
+
 @pytest.mark.parametrize(("stop_reason", "finish_reason"), [
     ("end_turn", "stop"), ("max_tokens", "length"), ("refusal", "content_filter"), ("cancelled", "stop"),
     ("max_turn_requests", "stop"),
