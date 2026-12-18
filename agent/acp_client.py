@@ -9,7 +9,9 @@ Subclasses customise the launch defaults and vendor quirks through class attribu
 (``default_command``, ``default_args``, ``command_env_vars``, ``args_env_var``,
 ``marker_base_url``, ``placeholder_model``, ``label``, ``missing_command_hint``,
 ``unsupported_transport_hint``) and two hooks (:meth:`ACPClient.model_entry_disabled`,
-:meth:`ACPClient.early_exit_error`).
+:meth:`ACPClient.early_exit_error`). A subclass that sends ``session/prompt`` over its own
+transport passes each result to :meth:`ACPClient.record_prompt_usage` so the completion
+reports the agent's token usage.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any, cast
@@ -56,6 +59,8 @@ _PROMPT_PREAMBLE = (
     "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
     "If no tool is needed, answer normally.",
 )
+_PROMPT_USAGE: ContextVar[list[Any] | None] = ContextVar("acp_prompt_usage", default=None)
+_ACP_USAGE_KEYS = ("inputTokens", "cachedReadTokens", "cachedWriteTokens", "outputTokens", "thoughtTokens")
 _INITIALIZE_PARAMS = {
     "protocolVersion": 1,
     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
@@ -252,6 +257,28 @@ def _effective_timeout(timeout: Any) -> float:
     return max((float(v) for v in candidates if isinstance(v, (int, float))), default=_DEFAULT_TIMEOUT_SECONDS)
 
 
+def _acp_count(usage: dict[str, Any], key: str) -> int:
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _completion_usage(reports: list[Any]) -> SimpleNamespace:
+    """OpenAI Chat usage summed over the ACP ``PromptResponse.usage`` reports of one completion.
+
+    ACP counts input, cache reads, cache writes, output and thought tokens apart (``totalTokens`` is
+    their sum); Chat ``prompt_tokens`` includes both cache buckets and ``completion_tokens`` the
+    reasoning. ``usage`` is optional in ACP, so an agent that omits it reports zero."""
+    usages = [report for report in reports if isinstance(report, dict)]
+    fresh, cache_read, cache_write, output, thought = (
+        sum(_acp_count(usage, key) for usage in usages) for key in _ACP_USAGE_KEYS)
+    prompt_tokens, completion_tokens = fresh + cache_read + cache_write, output + thought
+    return SimpleNamespace(
+        prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=cache_read, cache_write_tokens=cache_write),
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=thought),
+    )
+
+
 def _fs_read_text_file(params: dict[str, Any], cwd: str) -> Any:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Read")
     if block_error := get_read_block_error(str(path)):
@@ -322,6 +349,12 @@ class ACPClient:
         """Error message for a CLI that exited before answering, or None for the generic one."""
         return None
 
+    def record_prompt_usage(self, result: Any) -> None:
+        """Count a ``session/prompt`` result's ``usage`` toward the completion being built; a no-op
+        outside ``chat.completions.create``."""
+        if (reports := _PROMPT_USAGE.get()) is not None and isinstance(result, dict):
+            reports.append(result.get("usage"))
+
     def _resolve_command(self) -> str:
         return next((v for name in self.command_env_vars if (v := os.getenv(name, "").strip())), "") or self.default_command
 
@@ -391,7 +424,12 @@ class ACPClient:
         tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
     ) -> Any:
         prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
-        response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=model)
+        reports: list[Any] = []
+        usage_token = _PROMPT_USAGE.set(reports)
+        try:
+            response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=model)
+        finally:
+            _PROMPT_USAGE.reset(usage_token)
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
         message = SimpleNamespace(
             content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None, reasoning_content=reasoning or None,
@@ -399,7 +437,7 @@ class ACPClient:
         )
         completion = SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
-            usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0, total_tokens=0, prompt_tokens_details=SimpleNamespace(cached_tokens=0)),
+            usage=_completion_usage(reports),
             model=model or self.placeholder_model,
         )
         return _completion_to_stream_chunks(completion) if stream else completion
@@ -540,7 +578,8 @@ class ACPClient:
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]}
-            _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
+            self.record_prompt_usage(
+                _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts))
             return "".join(text_parts), "".join(reasoning_parts)
 
     def _handle_server_message(

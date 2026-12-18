@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent.acp_client import ACPClient
+from agent.usage_pricing import CanonicalUsage, normalize_usage
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -106,6 +107,55 @@ def test_malformed_vendor_model_options_fall_back_to_the_session_default(tmp_pat
     completion = _VendorClient(command=command, args=args, acp_cwd=str(tmp_path)).chat.completions.create(
         model="open-model", messages=[{"role": "user", "content": "hi"}], timeout=30)
     assert completion.choices[0].message.content == "hello"
+
+
+_PROMPT_USAGE = {"inputTokens": 12, "cachedReadTokens": 900, "cachedWriteTokens": 80, "outputTokens": 30,
+                 "thoughtTokens": 5, "totalTokens": 1027}
+
+
+def _buckets(usage) -> CanonicalUsage:
+    canonical = normalize_usage(usage, provider="vendor-acp", api_mode="chat_completions")
+    return CanonicalUsage(input_tokens=canonical.input_tokens, output_tokens=canonical.output_tokens,
+                          cache_read_tokens=canonical.cache_read_tokens, cache_write_tokens=canonical.cache_write_tokens,
+                          reasoning_tokens=canonical.reasoning_tokens)
+
+
+def test_completion_usage_is_the_agents_prompt_usage(tmp_path):
+    body = _CATALOG_SERVER.replace('result = {"stopReason": "end_turn"}',
+                                   f'result = {{"stopReason": "end_turn", "usage": {json.dumps(_PROMPT_USAGE)}}}')
+    command, *args = _server(tmp_path, body)
+    client = ACPClient(command=command, args=args, acp_cwd=str(tmp_path))
+    messages = [{"role": "user", "content": "hi"}]
+    expected = CanonicalUsage(input_tokens=12, output_tokens=35, cache_read_tokens=900, cache_write_tokens=80,
+                              reasoning_tokens=5)
+
+    completion = client.chat.completions.create(messages=messages, timeout=30)
+    assert _buckets(completion.usage) == expected
+    assert completion.usage.total_tokens == 1027
+    chunks = client.chat.completions.create(messages=messages, timeout=30, stream=True)
+    assert _buckets(chunks[-1].usage) == expected
+
+
+def test_completion_usage_is_zero_when_the_agent_reports_none(tmp_path):
+    command, *args = _server(tmp_path, _CATALOG_SERVER)
+    completion = ACPClient(command=command, args=args, acp_cwd=str(tmp_path)).chat.completions.create(
+        messages=[{"role": "user", "content": "hi"}], timeout=30)
+    assert _buckets(completion.usage) == CanonicalUsage()
+    assert completion.usage.total_tokens == 0
+
+
+def test_subclass_transport_reports_each_prompt_usage_through_record_prompt_usage(tmp_path):
+    class _OwnTransport(ACPClient):
+        def _run_prompt(self, prompt_text, *, timeout_seconds, model=None):
+            self.record_prompt_usage({"stopReason": "end_turn", "usage": _PROMPT_USAGE})
+            self.record_prompt_usage({"stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 4, "totalTokens": 7}})
+            self.record_prompt_usage({"stopReason": "end_turn"})
+            return "done", ""
+
+    completion = _OwnTransport(command="unused", acp_cwd=str(tmp_path)).chat.completions.create(
+        messages=[{"role": "user", "content": "hi"}], timeout=30)
+    assert _buckets(completion.usage) == CanonicalUsage(
+        input_tokens=15, output_tokens=39, cache_read_tokens=900, cache_write_tokens=80, reasoning_tokens=5)
 
 
 _FROZEN_SUBCLASS_PLUGIN = '''
